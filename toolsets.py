@@ -39,7 +39,7 @@ _HERMES_CORE_TOOLS = [
     # via check_fn — hidden outside the GUI).
     "read_terminal", "close_terminal", "open_preview", "read_preview", "focus_pane", "react_to_message",
     # File manipulation
-    "read_file", "write_file", "patch", "search_files",
+    "read_file", "write_file", "patch", "search_files", "read_code_structure",
     # Vision + image generation
     "vision_analyze", "image_generate",
     # BFL FLUX 3 video generation
