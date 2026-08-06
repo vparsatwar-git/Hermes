@@ -614,6 +614,10 @@ export function TreeGroup({
                   className={cn('absolute inset-0 overflow-auto', !isActive && 'pointer-events-none invisible')}
                   key={paneId}
                   {...hiddenPaneProps(!isActive)}
+                  style={{
+                    contentVisibility: isActive ? 'visible' : 'hidden',
+                    containIntrinsicSize: 'auto 1000px',
+                  }}
                 >
                   {pane?.render ? (
                     // Visibility flows to the pane so a kept-alive chat surface
