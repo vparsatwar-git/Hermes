@@ -500,6 +500,24 @@ export function useGatewayBoot({
           progress: 95
         })
         publish(conn)
+        // Seed the workspace BEFORE the gateway opens. route-resume (and every
+        // other session-restore path) is gated on gatewayState === 'open', so
+        // no session can be active yet: ensureDefaultWorkspaceCwd's live-session
+        // guard passes and the configured default project dir is applied
+        // deterministically — it cannot lose a race with a session restore the
+        // way the post-connect seed could on slow starts (#71873). A resumed
+        // session's own cwd supersedes this once its runtime arrives. Best
+        // effort: a failed seed must not brick boot (the remembered cwd is a
+        // fine fallback, and the post-connect seed retries it).
+        try {
+          await ensureDefaultWorkspaceCwd()
+        } catch (err) {
+          // Non-fatal: the remembered cwd is the fallback, and either the
+          // post-connect seed retries the sync or a resumed session's own cwd
+          // takes over.
+          console.warn('Failed to seed default workspace cwd pre-connect', err)
+        }
+
         // Mint a fresh WS URL right before connecting. For OAuth gateways the
         // ticket is single-use with a short TTL, so the ticket baked into
         // conn.wsUrl is stale; resolveGatewayWsUrl() re-mints it rather than
@@ -526,7 +544,12 @@ export function useGatewayBoot({
         })
 
         await Promise.all([
-          seedDefaultCwd(),
+          // The pre-connect seed already applied the configured default; this
+          // post-connect pass covers the remote backend default. Non-fatal: a
+          // failed sync must not abort boot (the remembered cwd remains).
+          seedDefaultCwd().catch(err =>
+            console.warn('Failed to sync default workspace cwd post-connect', err)
+          ),
           callbacksRef.current.refreshHermesConfig(),
           // Session-list population is never boot-fatal. The gateway WS is
           // already open by this point — a failed sidebar fetch (transient
