@@ -48,6 +48,8 @@ from cron.jobs import (
     pause_job,
     remove_job,
     resolve_job_ref,
+    resnapshot_all_unpinned,
+    resnapshot_job,
     resume_job,
     update_job,
 )
@@ -728,6 +730,7 @@ def cronjob(
     workdir: Optional[str] = None,
     no_agent: Optional[bool] = None,
     attach_to_session: Optional[bool] = None,
+    all: Optional[bool] = None,
     task_id: str = None,
 ) -> str:
     """Unified cron job management tool."""
@@ -828,6 +831,32 @@ def cronjob(
             jobs = [_format_job(job) for job in list_jobs(include_disabled=include_disabled)]
             return json.dumps({"success": True, "count": len(jobs), "jobs": jobs}, indent=2)
 
+        if normalized == "resnap":
+            if bool(all):
+                # Bulk: adopt the current global resolution for every job with
+                # an unpinned axis. No job_id required. Skips no_agent jobs and
+                # fully-pinned jobs (nothing unpinned to refresh).
+                updated = resnapshot_all_unpinned()
+                _notify_provider_jobs_changed_safe()
+                return json.dumps(
+                    {
+                        "success": True,
+                        "message": (
+                            f"Refreshed inference snapshots on {len(updated)} unpinned "
+                            "job(s) to the current global resolution. Jobs remain "
+                            "unpinned and will track future global changes."
+                        ),
+                        "updated_jobs": [_format_job(j) for j in updated],
+                    },
+                    indent=2,
+                )
+            if not job_id:
+                return tool_error(
+                    "resnap requires either `job_id=<id>` (single job) or `all=true` "
+                    "(refresh every unpinned job). Refusing to guess scope.",
+                    success=False,
+                )
+
         if not job_id:
             return tool_error(f"job_id is required for action '{normalized}'", success=False)
 
@@ -885,6 +914,27 @@ def cronjob(
             updated = resume_job(job_id)
             _notify_provider_jobs_changed_safe()
             return json.dumps({"success": True, "job": _format_job(updated)}, indent=2)
+
+        if normalized == "resnap":
+            # Single-job: refresh this job's snapshot(s) to the current global
+            # resolution without pinning it. (Bulk path handled above; the
+            # `all=true` case returns before job resolution.)
+            updated = resnapshot_job(job["id"])
+            if not updated:
+                return tool_error(f"Failed to resnap job '{job_id}'", success=False)
+            _notify_provider_jobs_changed_safe()
+            return json.dumps(
+                {
+                    "success": True,
+                    "message": (
+                        f"Cron job '{updated['name']}' refreshed to the current "
+                        "global inference resolution. It remains unpinned and will "
+                        "track future global changes."
+                    ),
+                    "job": _format_job(updated),
+                },
+                indent=2,
+            )
 
         if normalized in {"run", "run_now", "trigger"}:
             # Execute the job immediately rather than only scheduling it for the
@@ -1031,6 +1081,7 @@ CRONJOB_SCHEMA = {
 Use action='create' to schedule a new job from a prompt or one or more skills.
 Use action='list' to inspect jobs.
 Use action='update', 'pause', 'resume', 'remove', or 'run' to manage an existing job.
+Use action='resnap' to adopt the CURRENT global inference resolution for an unpinned job (or all unpinned jobs with all=true) WITHOUT pinning it — the job stays unpinned and keeps tracking future global changes. Use this after deliberately changing the default model so cron jobs follow the new default instead of failing the drift guard.
 
 To stop a job the user no longer wants: first action='list' to find the job_id, then action='remove' with that job_id. Never guess job IDs — always list first.
 
@@ -1048,11 +1099,15 @@ Important safety rule: cron-run sessions should not recursively schedule more cr
         "properties": {
             "action": {
                 "type": "string",
-                "description": "One of: create, list, update, pause, resume, remove, run. When action=create, the 'schedule' and 'prompt' fields are REQUIRED."
+                "description": "One of: create, list, update, pause, resume, remove, run, resnap. When action=create, the 'schedule' and 'prompt' fields are REQUIRED. When action=resnap, pass either job_id (single job) or all=true (every unpinned job)."
             },
             "job_id": {
                 "type": "string",
-                "description": "Required for update/pause/resume/remove/run"
+                "description": "Required for update/pause/resume/remove/run. For resnap: the job to adopt the current global inference resolution (omit if all=true)."
+            },
+            "all": {
+                "type": "boolean",
+                "description": "Only for action='resnap'. all=true refreshes the inference snapshot of EVERY unpinned agent job to the current global resolution (bulk 'make everything follow my new default'). Must be explicitly set to true — never implied. Omit (or false) to resnap a single job via job_id."
             },
             "prompt": {
                 "type": "string",
@@ -1184,6 +1239,8 @@ registry.register(
         enabled_toolsets=args.get("enabled_toolsets"),
         workdir=args.get("workdir"),
         no_agent=args.get("no_agent"),
+        attach_to_session=args.get("attach_to_session"),
+        all=args.get("all"),
         task_id=kw.get("task_id"),
     ),
     check_fn=check_cronjob_requirements,
