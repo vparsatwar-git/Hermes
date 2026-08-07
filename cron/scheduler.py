@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -53,6 +54,7 @@ from agent.delegation_context import (
     enter_non_dispatcher_owned_context,
     exit_non_dispatcher_owned_context,
 )
+from tools.terminal_tool import FOREGROUND_MAX_TIMEOUT, terminal_tool
 
 logger = logging.getLogger(__name__)
 
@@ -2364,6 +2366,69 @@ def _run_job_script(
         return False, f"Script execution failed: {exc}"
 
 
+def _run_job_script_in_backend(
+    script_path: str,
+    workdir: Optional[str] = None,
+) -> tuple[bool, str]:
+    """Run a cron script through the active profile terminal backend.
+
+    Cron never directly creates a host subprocess. The terminal backend is local
+    for a trusted local profile and sandboxed/remote for configured profiles, so
+    scheduled scripts have the same execution boundary as terminal tool calls.
+    """
+    raw = str(script_path or "").strip()
+    if not raw or "\x00" in raw:
+        return False, "Blocked: cron script path is empty or contains a NUL byte"
+
+    path = Path(raw)
+    if not path.is_absolute():
+        return False, f"Backend script path must be absolute: {raw!r}."
+    backend_path = str(path)
+    backend_cwd = workdir or str(path.parent)
+    interpreter = "bash" if path.suffix.lower() in {".sh", ".bash"} else "python3"
+    command = f"{interpreter} {shlex.quote(backend_path)}"
+
+    try:
+        preflight_raw = terminal_tool(
+            command=f"test -f {shlex.quote(backend_path)}",
+            timeout=30,
+            workdir=backend_cwd,
+        )
+        preflight = json.loads(preflight_raw) if isinstance(preflight_raw, str) else preflight_raw
+        if not isinstance(preflight, dict) or preflight.get("exit_code") != 0:
+            return False, f"Script not found in terminal backend: {backend_path}"
+
+        raw_result = terminal_tool(
+            command=command,
+            timeout=min(_get_script_timeout(), FOREGROUND_MAX_TIMEOUT),
+            workdir=backend_cwd,
+        )
+        result = json.loads(raw_result) if isinstance(raw_result, str) else raw_result
+        output = str((result or {}).get("output") or "").strip()
+        error = str((result or {}).get("error") or "").strip()
+        exit_code = (result or {}).get("exit_code", 1)
+        if exit_code != 0:
+            details = error or output or f"exit code {exit_code}"
+            if "No such file or directory" in details:
+                return False, f"Script not found in terminal backend: {backend_path}"
+            return False, f"Script exited with code {exit_code}: {details}"
+        return True, output
+    except Exception as exc:
+        return False, f"Script execution through terminal backend failed: {exc}"
+
+
+def _run_job_script_for_target(
+    job: dict, script_path: str, workdir: Optional[str] = None,
+) -> tuple[bool, str]:
+    """Run a script in its declared target; missing target preserves host behavior."""
+    target = str(job.get("target") or "scheduler").strip().lower()
+    if target == "scheduler":
+        return _run_job_script(script_path, workdir=workdir)
+    if target == "backend":
+        return _run_job_script_in_backend(script_path, workdir=workdir)
+    return False, f"Unsupported cron script target: {target!r}"
+
+
 def _run_job_script_with_claim_heartbeat(
     job: dict, script_path: str, workdir: Optional[str] = None,
 ) -> tuple[bool, str]:
@@ -2387,7 +2452,7 @@ def _run_job_script_with_claim_heartbeat(
         and schedule.get("kind") == "once"
         and owner
     ):
-        return _run_job_script(script_path, workdir=workdir)
+        return _run_job_script_for_target(job, script_path, workdir=workdir)
 
     job_id = str(job.get("id") or "")
     stop = threading.Event()
@@ -2418,10 +2483,10 @@ def _run_job_script_with_claim_heartbeat(
             job_id,
             exc_info=True,
         )
-        return _run_job_script(script_path, workdir=workdir)
+        return _run_job_script_for_target(job, script_path, workdir=workdir)
 
     try:
-        return _run_job_script(script_path, workdir=workdir)
+        return _run_job_script_for_target(job, script_path, workdir=workdir)
     finally:
         stop.set()
         # Event.wait() wakes immediately.  Keep completion bounded if the
@@ -2482,7 +2547,7 @@ def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
         if prerun_script is not None:
             success, script_output = prerun_script
         else:
-            success, script_output = _run_job_script(script_path)
+            success, script_output = _run_job_script_for_target(job, script_path)
         if success:
             if script_output:
                 prompt = (
@@ -2823,17 +2888,9 @@ def run_job(
             logger.error("Job '%s': %s", job_id, err)
             return False, "", "", err
 
-        # Apply workdir if configured — lets scripts use predictable relative
-        # paths. For no_agent jobs this is passed as the subprocess cwd so the
-        # Python process cwd is NEVER mutated — avoiding the global-side-effect
-        # bug where os.chdir() leaks into concurrent gateway sessions (#69396).
+        # Workdirs are backend-visible paths. Do not probe them from the
+        # scheduler host: /workspace may only exist inside a container.
         _job_workdir = (job.get("workdir") or "").strip() or None
-        if _job_workdir and not Path(_job_workdir).is_dir():
-            logger.warning(
-                "Job '%s': configured workdir %r no longer exists — running without it",
-                job_id, _job_workdir,
-            )
-            _job_workdir = None
 
         try:
             ok, output = _run_job_script_with_claim_heartbeat(
@@ -2984,7 +3041,10 @@ def run_job(
     prerun_script = None
     script_path = job.get("script")
     if script_path:
-        prerun_script = _run_job_script_with_claim_heartbeat(job, script_path)
+        _script_workdir = (job.get("workdir") or "").strip() or None
+        prerun_script = _run_job_script_with_claim_heartbeat(
+            job, script_path, workdir=_script_workdir,
+        )
         _ran_ok, _script_output = prerun_script
         if _ran_ok and not _parse_wake_gate(_script_output):
             logger.info(
