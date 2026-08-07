@@ -36,6 +36,7 @@ import { stopBackendChild as stopBackendChildImpl } from './backend-child'
 import { dashboardFallbackArgs, sourceDeclaresServe } from './backend-command'
 import { createBackendConnectionState } from './backend-connection-state'
 import { buildDesktopBackendEnv, hermesManagedNodePathEntries, normalizeHermesHomeRoot } from './backend-env'
+import { chooseWindowsHermesHome } from './hermes-home'
 import { isReauthRequiredError, waitForHermesReady } from './backend-health'
 import {
   canImportHermesCli,
@@ -564,13 +565,15 @@ function resolveHermesHome() {
     const localappdata = path.join(process.env.LOCALAPPDATA, 'hermes')
     const legacy = path.join(app.getPath('home'), '.hermes')
 
-    // Migrate transparently to LOCALAPPDATA, but honour an existing legacy
-    // ~/.hermes setup (no LOCALAPPDATA install yet) so users don't lose state.
-    if (!directoryExists(localappdata) && directoryExists(legacy)) {
-      return legacy
-    }
-
-    return localappdata
+    // Decide by actual data, not bare directory existence. The installer
+    // creates %LOCALAPPDATA%\hermes before the Electron app first runs,
+    // so directoryExists(localappdata) is always true post-install and the
+    // legacy branch is never reached — silently orphaning an existing CLI
+    // setup with sessions, config, skills and memories (#40178).
+    return chooseWindowsHermesHome(localappdata, legacy, {
+      fileExists,
+      directoryExists,
+    })
   }
 
   return path.join(app.getPath('home'), '.hermes')
